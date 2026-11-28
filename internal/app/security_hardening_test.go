@@ -319,6 +319,33 @@ func TestAdminAPI_EmptyTokenIsLocalOnly(t *testing.T) {
 	}
 }
 
+func TestAdminAPI_LocalOnlyDoesNotTrustProxyForwarding(t *testing.T) {
+	oldCfg := cfg
+	defer func() { cfg = oldCfg }()
+	cfg.AdminToken = ""
+	cfg.TrustedProxies = []string{"127.0.0.1", "::1"}
+
+	// A reverse proxy on this host forwards a remote caller: loopback peer,
+	// remote client address. Without a token that must not count as local.
+	req := httptest.NewRequest("GET", "/admin/api/apikey", nil)
+	req.RemoteAddr = "127.0.0.1:40000"
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
+	w := httptest.NewRecorder()
+	requireAuth(handleAdminAPIKey)(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("proxied remote caller: got %d, want 403", w.Code)
+	}
+
+	// Same loopback peer with no forwarding header is a local operator.
+	local := httptest.NewRequest("GET", "/admin/api/apikey", nil)
+	local.RemoteAddr = "127.0.0.1:40001"
+	lw := httptest.NewRecorder()
+	requireAuth(handleAdminAPIKey)(lw, local)
+	if lw.Code != http.StatusOK {
+		t.Fatalf("local caller: got %d, want 200", lw.Code)
+	}
+}
+
 func TestAdminAPI_TokenRequiredWhenConfigured(t *testing.T) {
 	oldCfg := cfg
 	defer func() { cfg = oldCfg }()

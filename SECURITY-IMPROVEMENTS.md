@@ -20,7 +20,7 @@
 
 ### Issue: Empty Admin Token Bypass
 - **Problem:** `cfg.AdminToken == ""` returned `true`, allowing unauthenticated admin access — with the default `host: 0.0.0.0` this exposed `GET /admin/api/apikey` to anyone who could reach the port
-- **Fix:** With an empty token the admin UI/API now only accepts requests whose peer address is loopback (`authOK` → `isLocalRequest`); remote callers get `403` with a message telling them to set `admin_token`. A startup warning (`checkAdminAuthConfig`) still explains this when the host is not a loopback address
+- **Fix:** With an empty token the admin UI/API now only accepts requests whose peer address is loopback (`authOK` → `isLocalRequest`); remote callers get `403` with a message telling them to set `admin_token`. A loopback peer reached through a trusted reverse proxy that reports a non-loopback client (X-Forwarded-For) is treated as remote. A startup warning (`checkAdminAuthConfig`) still explains this when the host is not a loopback address
 - **File:** `internal/app/admin.go`, `internal/app/app.go`
 
 ---

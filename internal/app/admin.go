@@ -149,6 +149,15 @@ func getClientIP(r *http.Request) string {
 	if !isTrustedProxy(peer) {
 		return peer
 	}
+	if ip := forwardedClientIP(r); ip != "" {
+		return ip
+	}
+	return peer
+}
+
+// forwardedClientIP returns the client address a trusted proxy reported, or ""
+// when the request carries no usable forwarding header.
+func forwardedClientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		parts := strings.Split(xff, ",")
 		for i := len(parts) - 1; i >= 0; i-- {
@@ -162,16 +171,29 @@ func getClientIP(r *http.Request) string {
 	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
 		return hostOnly(xri)
 	}
-	return peer
+	return ""
 }
 
-// isLocalRequest reports whether the request came straight from this machine
-// (loopback peer).
+// isLocalRequest reports whether the request came from this machine.
+//
+// A loopback peer alone is not enough: a reverse proxy running on the same host
+// forwards remote callers with a loopback peer address too. When the peer is a
+// trusted proxy and its forwarding header names a non-loopback client, the
+// request is remote.
 func isLocalRequest(r *http.Request) bool {
-	if ip := net.ParseIP(hostOnly(r.RemoteAddr)); ip != nil {
-		return ip.IsLoopback()
+	peer := net.ParseIP(hostOnly(r.RemoteAddr))
+	if peer == nil || !peer.IsLoopback() {
+		return false
 	}
-	return false
+	if isTrustedProxy(r.RemoteAddr) {
+		if ip := forwardedClientIP(r); ip != "" {
+			p := net.ParseIP(ip)
+			if p == nil || !p.IsLoopback() {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func newSessionToken() string {
