@@ -476,15 +476,18 @@ func TestRequestTooLarge_MCP(t *testing.T) {
 func TestRequestBodyUnderLimitIsAccepted(t *testing.T) {
 	withRequestBodyLimit(t, 4096)
 
-	body := `{"model":"gemini-3.6-flash","messages":[{"role":"user","content":"hi"}]}`
+	// An unknown model is rejected right after the body is read, so reaching that
+	// 400 proves the body cleared the size gate without calling upstream.
+	body := `{"model":"definitely-not-a-model","messages":[{"role":"user","content":"hi"}]}`
 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
 	w := httptest.NewRecorder()
 	handleChatCompletions(w, req)
 
-	// No upstream is reachable in unit tests; anything but 413 proves the body
-	// passed the size gate.
 	if w.Code == http.StatusRequestEntityTooLarge {
 		t.Fatalf("body of %d bytes rejected with a 4096-byte limit", len(body))
+	}
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "unknown model") {
+		t.Fatalf("got %d %q, want 400 unknown model (body should pass the size gate)", w.Code, w.Body.String())
 	}
 }
 
