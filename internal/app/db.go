@@ -146,14 +146,14 @@ func getDB() *dbx {
 		conn.SetMaxOpenConns(8)
 		conn.SetMaxIdleConns(4)
 		conn.SetConnMaxLifetime(0)
-		
+		// mysql/pg 驱动默认不接受多语句 Exec，按方言逐条建表。
 		for _, stmt := range schemaStatements(curDialect) {
 			if _, err := conn.Exec(stmt); err != nil {
-				
+				// mysql 的 CREATE INDEX 没有 IF NOT EXISTS，重启时重复报错，容忍。
 				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt)), "CREATE INDEX") {
 					continue
 				}
-				
+				// sqlite 最常见 SQLITE_CANTOPEN(14)：目录能进但写不了，判据+解法一起打。
 				hint := ""
 				if curDialect == dialectSQLite {
 					hint = dbPermHint(sqliteDir)
@@ -162,7 +162,7 @@ func getDB() *dbx {
 				os.Exit(1)
 			}
 		}
-		
+		// 老 sqlite 库的列迁移。新库/mysql/pg 不需要（跑了也只是报错忽略），只在 sqlite 上做。
 		if curDialect == dialectSQLite {
 			_, _ = conn.Exec(`ALTER TABLE requests ADD COLUMN upstream_model TEXT`)
 			_, _ = conn.Exec(`ALTER TABLE requests ADD COLUMN account_id INTEGER`)
@@ -171,23 +171,17 @@ func getDB() *dbx {
 			_, _ = conn.Exec(`ALTER TABLE requests DROP COLUMN prompt_preview`)
 			_, _ = conn.Exec(`ALTER TABLE requests DROP COLUMN response_preview`)
 		}
-		
-		
+		// authuser 列三种库的老库都要补：缺这一列时查账号的 SELECT 整条失败、池子直接空掉。
+		// 这句语法三种库通用，已有该列时报错忽略。
 		_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN authuser INTEGER NOT NULL DEFAULT 0`)
 		db = conn
 		dbw = &dbx{conn}
 		logf("[db] opened dialect=%d driver=%s", curDialect, driver)
-		
-		// Warn about plaintext storage of sensitive credentials (CWE-312)
-		if curDialect == dialectSQLite {
-			fmt.Fprintf(os.Stderr, "[db] WARNING: SQLite stores cookies/API keys in plaintext. "+
-				"Ensure DB file permissions are restricted and backups are encrypted.\n")
-		}
 	})
 	return dbw
 }
 
-
+// Request rows ───────────────────────────────────────────────────────────────
 
 type RequestRow struct {
 	ID            int64  `json:"id"`
@@ -210,71 +204,17 @@ type RequestRow struct {
 	Stream        int    `json:"stream"`
 }
 
-// sanitizeError masks sensitive information in error messages before storing in DB (CWE-532)
-// Masks API keys, Google cookies, and authorization headers
+// sanitizeError masks credentials quoted in error text before it is written to
+// the requests table (CWE-532). It shares the log masker, so only the secret
+// value is replaced and the reason for the error stays readable.
 func sanitizeError(errStr string) string {
-	// Mask API keys (sk-..., key=..., api_key=...)
-	if idx := strings.Index(errStr, "sk-"); idx >= 0 {
-		start := idx
-		if start > 50 {
-			start = idx - 50
-		}
-		end := idx + 50
-		if end > len(errStr) {
-			end = len(errStr)
-		}
-		errStr = errStr[:start] + "[REDACTED_API_KEY]" + errStr[end:]
-	}
-	
-	// Mask Google session cookies (SID=..., SIDCC=..., __Secure-...)
-	cookiePatterns := []string{"SID=", "SIDCC=", "__Secure-1PSID=", "__Secure-3PSID=", "APISID=", "HSID=", "SSID="}
-	for _, pattern := range cookiePatterns {
-		if idx := strings.Index(errStr, pattern); idx >= 0 {
-			start := idx
-			if start > 50 {
-				start = idx - 50
-			}
-			end := idx + 100
-			if end > len(errStr) {
-				end = len(errStr)
-			}
-			errStr = errStr[:start] + "[REDACTED_GOOGLE_COOKIE]" + errStr[end:]
-		}
-	}
-	
-	// Mask Authorization headers (Bearer ...)
-	if idx := strings.Index(errStr, "Bearer "); idx >= 0 {
-		start := idx
-		if start > 50 {
-			start = idx - 50
-		}
-		end := idx + 100
-		if end > len(errStr) {
-			end = len(errStr)
-		}
-		errStr = errStr[:start] + "[REDACTED_AUTH_HEADER]" + errStr[end:]
-	}
-	
-	// Mask cookie values in general (cookie=... or Cookie: ...)
-	if idx := strings.Index(strings.ToLower(errStr), "cookie:"); idx >= 0 {
-		start := idx
-		if start > 50 {
-			start = idx - 50
-		}
-		end := idx + 200
-		if end > len(errStr) {
-			end = len(errStr)
-		}
-		errStr = errStr[:start] + "[REDACTED_COOKIE_HEADER]" + errStr[end:]
-	}
-	
-	return errStr
+	return maskSensitiveData(errStr)
 }
 
 func insertRequest(r *RequestRow) {
-	// Sanitize error message before storing in DB (CWE-532)
+	// Mask secrets in the error text before persisting it (CWE-532)
 	r.Error = sanitizeError(r.Error)
-	
+
 	_, err := getDB().Exec(`INSERT INTO requests
         (ts, model, upstream_model, proxy_id, proxy_name, account_id, account_label,
          status, error, ttfb_ms, total_ms,
@@ -290,7 +230,7 @@ func insertRequest(r *RequestRow) {
 	}
 }
 
-
+// Sessions ───────────────────────────────────────────────────────────────────
 
 func createSession(token string, ttl time.Duration) {
 	now := time.Now().Unix()
@@ -313,7 +253,7 @@ func validSession(token string) bool {
 	return time.Now().Unix() < exp
 }
 
-
+// KV helpers ─────────────────────────────────────────────────────────────────
 
 func kvGet(k string) string {
 	var v string
@@ -328,14 +268,14 @@ func kvSet(k, v string) error {
 	return err
 }
 
-
-
-
-
-
-
+// dbPermHint 在数据库打不开时给出可操作的提示。
+//
+// 判据：容器镜像是 distroless + USER nonroot（uid 65532），而 bind mount 会用宿主
+// 目录的属主整个盖掉镜像里 /data 的属主。宿主上目录不存在时 Docker 自动建、属主是
+// root，于是容器里的 65532 写不进去 —— 实测这就是 `unable to open database file (14)`
+// 的成因（同一条命令只把属主 chown 成 65532 就能起来）。
 func dbPermHint(dir string) string {
-	uid := os.Getuid() 
+	uid := os.Getuid() // Windows 上返回 -1，那边不涉及这个问题
 	return fmt.Sprintf(""+
 		"      当前进程 uid=%d，写不进目录 %s。\n"+
 		"      Docker 部署最常见的原因是 bind mount 的宿主目录属主是 root，\n"+

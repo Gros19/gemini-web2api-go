@@ -21,7 +21,7 @@ func logf(format string, args ...interface{}) {
 	globalLogBuffer.Add(now, msg, raw)
 }
 
-
+// maskKey shows "sk-gemini-XXXX...YYYY" for banner. Empty stays empty.
 func maskKey(k string) string {
 	if k == "" {
 		return "(disabled)"
@@ -32,7 +32,7 @@ func maskKey(k string) string {
 	return k[:12] + "..." + k[len(k)-4:]
 }
 
-
+// Run 是进程入口，由根目录的 main.go 调用。
 func Run() {
 	port := flag.Int("port", 0, "listening port (default: 8083 or config.json)")
 	configPath := flag.String("config", "", "path to config.json")
@@ -75,13 +75,23 @@ func Run() {
 	if envTok := os.Getenv("ADMIN_TOKEN"); envTok != "" && cfg.AdminToken == "" {
 		cfg.AdminToken = envTok
 	}
+	// Trusted reverse proxy IPs/CIDRs can also come from the environment
+	// (handy in docker-compose, where editing JSON is awkward).
+	if envProxies := os.Getenv("TRUSTED_PROXIES"); envProxies != "" {
+		cfg.TrustedProxies = cfg.TrustedProxies[:0]
+		for _, p := range strings.Split(envProxies, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				cfg.TrustedProxies = append(cfg.TrustedProxies, p)
+			}
+		}
+	}
 
-	
+	// boot DB and load proxy pool
 	getDB()
-	initRuntimeConfig() 
+	initRuntimeConfig() // 面板改过的运行时配置盖在启动配置之上
 	loadProxies()
-	seedProxiesFromConfig() 
-	seedCookiesFromConfig() 
+	seedProxiesFromConfig() // --proxy / 遗留静态代理并进代理池
+	seedCookiesFromConfig() // --cookie-file / 遗留单 cookie 并进 cookie 池
 	resolvedAPIKey := initAPIKey(*apiKey)
 	initTokenizer()
 	startScheduler()
@@ -117,16 +127,16 @@ func Run() {
 			writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		}
 	}))
-	
+	// /v1/videos —— OpenAI(Sora) 形状的异步视频生成。POST 建任务，GET 轮询，GET .../content 下 MP4。
 	mux.HandleFunc("/v1/videos", requireAPIKey(handleCreateVideo))
 	mux.HandleFunc("/v1/videos/", requireAPIKey(handleVideoItem))
-	
-	
+	// Google 原生 Gemini API 形状（/v1beta/models/{model}:generateContent 等），给 Google SDK
+	// 和网关的 Google provider 用。翻译层在 gemini_api.go，底下跟 OpenAI 接口同一条链。
 	mux.HandleFunc("/v1beta/models", requireAPIKey(handleGeminiModels))
 	mux.HandleFunc("/v1beta/models/", requireAPIKey(handleGeminiModelItem))
-	mux.HandleFunc("/v1/models/", requireAPIKey(handleV1GeminiAction)) 
-	
-	
+	mux.HandleFunc("/v1/models/", requireAPIKey(handleV1GeminiAction)) // google-genai 3.x 默认走 v1
+	// MCP over HTTP（Streamable HTTP）：跟 OpenAI 接口同进程同端口，暴露 web_search。
+	// 用同一把 API key 鉴权，客户端配 Authorization: Bearer <key> 连这个 URL。
 	mux.HandleFunc("/mcp", requireAPIKey(handleMCPHTTP))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
@@ -136,7 +146,7 @@ func Run() {
 		}
 	})
 
-	
+	// ─── Admin UI + API ────────────────────────────────────────────────
 	if cfg.AdminEnabled {
 		mux.HandleFunc("/admin", handleAdminUI)
 		mux.HandleFunc("/admin/", handleAdminUI)
@@ -159,20 +169,19 @@ func Run() {
 	}
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
-	
-	// Check admin auth configuration before starting
+	// Listening externally with no admin token: say so up front (the admin API
+	// falls back to loopback-only).
 	if warn := checkAdminAuthConfig(cfg.Host); warn != "" {
-		fmt.Fprintf(os.Stderr, "%s\\n", warn)
+		fmt.Fprintf(os.Stderr, "%s\n", warn)
 	}
-	
 	server := &http.Server{
 		Addr:         addr,
 		Handler:      mux,
 		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 0, 
+		WriteTimeout: 0, // streaming responses can be long
 	}
-	
-	
+	// 先绑定端口再打印横幅：端口被占时不会印出 Listening，印出来时端口已经能连，
+	// 拉起本程序的父进程可以把 Listening 这一行当就绪信号（#101）。
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
@@ -199,7 +208,7 @@ func Run() {
 	fmt.Printf("  API key:     %s%s\n", maskKey(resolvedAPIKey),
 		map[bool]string{true: "  (locked by flag/env)", false: "  (mutable in admin UI)"}[apiKeyLocked])
 	if cfg.AdminEnabled {
-		authMode := "no auth (open)"
+		authMode := "no auth (local only)"
 		if cfg.AdminToken != "" {
 			authMode = "token auth"
 		}
@@ -227,16 +236,16 @@ func Run() {
 	}
 }
 
-
-
-
-
-
-
-
+// warnEnvProxyIgnored 在设了代理环境变量、但代理池是空的时候提醒一句。
+//
+// Linux 上的惯例是 HTTP 客户端自动读 HTTP_PROXY / ALL_PROXY（Go 标准库有现成的
+// http.ProxyFromEnvironment），我们用的是显式 http.ProxyURL，一个都不读。这是
+// 有意的：宿主机上随手一个 export 会悄悄改变出口 IP，而面板仍显示直连，排查时
+// 会被带偏。但"没生效且毫无反馈"同样难查 —— 有用户按 systemd drop-in 的常规做法
+// 注入了这几个变量，折腾很久才发现要在面板配。所以不读归不读，得说一声。
 func warnEnvProxyIgnored() {
-	
-	
+	// 大小写两种写法都查，但只报一个名字：Windows 的环境变量大小写不敏感，
+	// 全列出来会变成 "HTTPS_PROXY / https_proxy" 这种看着像两个变量的噪音。
 	var set []string
 	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} {
 		if os.Getenv(k) != "" || os.Getenv(strings.ToLower(k)) != "" {

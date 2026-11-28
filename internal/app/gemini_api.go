@@ -374,9 +374,15 @@ func handleGeminiModelItem(w http.ResponseWriter, r *http.Request) {
 // parseGeminiRequest 读请求体并翻成 OpenAI messages。出错时已经写好 400。
 func parseGeminiRequest(w http.ResponseWriter, r *http.Request) (*geminiAPIRequest, []map[string]interface{},
 	[]map[string]interface{}, interface{}, bool) {
-	body, err := io.ReadAll(r.Body)
+	// Same request body limit as the other endpoints (CWE-400); overflow is a 413.
+	limit := maxRequestBody()
+	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		writeGeminiError(w, 400, err.Error())
+		return nil, nil, nil, nil, false
+	}
+	if int64(len(body)) > limit {
+		writeGeminiError(w, 413, fmt.Sprintf("request body too large: limit is %d bytes (max_request_body_bytes)", limit))
 		return nil, nil, nil, nil, false
 	}
 	var req geminiAPIRequest

@@ -71,9 +71,22 @@ func handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	limit := maxRequestBody()
+	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
 		writeMCPHTTPError(w, nil, -32700, "read error")
+		return
+	}
+	if int64(len(body)) > limit {
+		// Same size limit as every other endpoint: 413 with a JSON body (the
+		// JSON-RPC error object doubles as that body here).
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		b, _ := json.Marshal(rpcResponse{JSONRPC: "2.0", Error: &rpcError{
+			Code:    -32600,
+			Message: fmt.Sprintf("request body too large: limit is %d bytes (max_request_body_bytes)", limit),
+		}})
+		w.Write(b)
 		return
 	}
 	var req rpcRequest

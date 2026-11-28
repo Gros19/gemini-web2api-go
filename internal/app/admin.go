@@ -21,7 +21,20 @@ const (
 	sessionTTL        = 7 * 24 * time.Hour
 )
 
-// Login attempt rate limiter (per-IP, 5-minute window, max 10 attempts)
+// ─── Login rate limiting (failures only) ─────────────────────────────────
+
+const (
+	// Failure budget and window: one address may get 10 wrong tokens per 5 minutes.
+	loginWindow      = 5 * time.Minute
+	loginMaxFailures = 10
+)
+
+// loginLimiter records **failed** login attempts per client address.
+//
+// Only failures count, and a successful login clears the counter (CWE-307).
+// The first attempt used to be counted before the token was checked, so a few
+// normal logins locked the operator out while a brute-force run shared the
+// same budget.
 type loginLimiter struct {
 	mu       sync.Mutex
 	attempts map[string][]time.Time
@@ -31,52 +44,134 @@ var loginLimiterInstance = &loginLimiter{
 	attempts: make(map[string][]time.Time),
 }
 
-func (l *loginLimiter) allow(ip string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	
-	now := time.Now()
-	window := 5 * time.Minute
-	maxAttempts := 10
-	
-	// Clean old entries
-	var recent []time.Time
+// pruneLocked drops entries outside the window and returns the ones still in it.
+// The caller holds the lock.
+func (l *loginLimiter) pruneLocked(ip string, now time.Time) []time.Time {
+	recent := l.attempts[ip][:0]
 	for _, t := range l.attempts[ip] {
-		if now.Sub(t) < window {
+		if now.Sub(t) < loginWindow {
 			recent = append(recent, t)
 		}
 	}
-	l.attempts[ip] = recent
-	
-	if len(recent) >= maxAttempts {
-		return false
-	}
-	
-	l.attempts[ip] = append(recent, now)
-	return true
+	return recent
 }
 
-func getClientIP(r *http.Request) string {
-	// Check X-Forwarded-For first (for proxy environments)
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// Take the first IP in the list
-		for _, ip := range strings.Split(xff, ",") {
-			ip = strings.TrimSpace(ip)
-			if ip != "" {
-				return ip
-			}
+// sweepLocked drops expired addresses once the map grows, so a spread of
+// source addresses cannot make it grow without bound.
+func (l *loginLimiter) sweepLocked(now time.Time) {
+	if len(l.attempts) < 64 {
+		return
+	}
+	for ip, ts := range l.attempts {
+		if len(ts) == 0 || now.Sub(ts[len(ts)-1]) >= loginWindow {
+			delete(l.attempts, ip)
 		}
 	}
-	// Check X-Real-IP
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return strings.TrimSpace(xri)
+}
+
+// allow reports whether ip may try a login now. It records nothing.
+func (l *loginLimiter) allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	recent := l.pruneLocked(ip, now)
+	if len(recent) == 0 {
+		delete(l.attempts, ip)
+	} else {
+		l.attempts[ip] = recent
 	}
-	// Fall back to RemoteAddr
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+	l.sweepLocked(now)
+	return len(recent) < loginMaxFailures
+}
+
+// fail records one failed attempt for ip.
+func (l *loginLimiter) fail(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	recent := append(l.pruneLocked(ip, now), now)
+	l.attempts[ip] = recent
+}
+
+// reset clears the failure history for ip (successful login).
+func (l *loginLimiter) reset(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.attempts, ip)
+}
+
+// hostOnly strips the port from an address ("1.2.3.4:5678" → "1.2.3.4",
+// "[::1]:8080" → "::1").
+func hostOnly(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
 	}
-	return ip
+	return strings.Trim(addr, "[]")
+}
+
+// isTrustedProxy reports whether addr is a configured reverse proxy (exact IP
+// or inside one of the CIDR ranges).
+func isTrustedProxy(addr string) bool {
+	ip := net.ParseIP(hostOnly(addr))
+	if ip == nil {
+		return false
+	}
+	for _, entry := range cfg.TrustedProxies {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if _, network, err := net.ParseCIDR(entry); err == nil {
+			if network.Contains(ip) {
+				return true
+			}
+			continue
+		}
+		if other := net.ParseIP(entry); other != nil && other.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// getClientIP returns the address the login limiter keys on.
+//
+// X-Forwarded-For / X-Real-IP are written by the client, and trusting them
+// unconditionally let anyone try passwords forever by sending a fresh fake
+// value each time (CWE-290/307). They are read only when the direct peer is a
+// configured trusted proxy, i.e. the request really came through our own
+// reverse proxy; the list is walked right to left, skipping known proxies, and
+// the first other address is used. Otherwise the peer address wins.
+func getClientIP(r *http.Request) string {
+	peer := hostOnly(r.RemoteAddr)
+	if !isTrustedProxy(peer) {
+		return peer
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			ip := strings.TrimSpace(parts[i])
+			if ip == "" || isTrustedProxy(ip) {
+				continue
+			}
+			return hostOnly(ip)
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return hostOnly(xri)
+	}
+	return peer
+}
+
+// isLocalRequest reports whether the request came straight from this machine
+// (loopback peer).
+func isLocalRequest(r *http.Request) bool {
+	if ip := net.ParseIP(hostOnly(r.RemoteAddr)); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 func newSessionToken() string {
@@ -85,13 +180,19 @@ func newSessionToken() string {
 	return hex.EncodeToString(b)
 }
 
-
-
-
-
+// authOK accepts either:
+//  1. Cookie gemini_admin_session matching a valid sessions row
+//  2. Authorization: Bearer <admin_token>
+//
+// Query-token authentication was removed (CWE-598). When no admin_token is
+// configured, only loopback callers are accepted.
 func authOK(r *http.Request) bool {
 	if cfg.AdminToken == "" {
-		return true 
+		// With no admin_token only local management is allowed (CWE-306). This
+		// used to return true, so a deployment accidentally bound to 0.0.0.0
+		// handed the API key to any caller: GET /admin/api/apikey needed no
+		// credentials at all. Remote callers are now refused.
+		return isLocalRequest(r)
 	}
 	if c, err := r.Cookie(sessionCookieName); err == nil && validSession(c.Value) {
 		return true
@@ -101,15 +202,26 @@ func authOK(r *http.Request) bool {
 			return true
 		}
 	}
-	// URL query token authentication removed for security (CWE-598)
-	// Query parameters can leak via proxy logs, browser history, analytics
 	return false
+}
+
+// writeAuthFailure explains the refusal: with no token configured it gives the
+// configuration hint instead of a bare 401.
+func writeAuthFailure(w http.ResponseWriter) {
+	if cfg.AdminToken == "" {
+		writeJSON(w, 403, map[string]string{
+			"error": "admin api is local-only while admin_token is empty: " +
+				"set admin_token (--admin-token flag, ADMIN_TOKEN env or admin_token in config.json) to manage it remotely",
+		})
+		return
+	}
+	writeJSON(w, 401, map[string]string{"error": "unauthorized"})
 }
 
 func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !authOK(r) {
-			writeJSON(w, 401, map[string]string{"error": "unauthorized"})
+			writeAuthFailure(w)
 			return
 		}
 		next(w, r)
@@ -117,14 +229,21 @@ func requireAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
-	// Rate limit login attempts (per-IP, 5-minute window, max 10 attempts)
+	// Like the admin API, no-token deployments only serve this machine —
+	// otherwise anyone could obtain a session by sending an empty token.
+	if cfg.AdminToken == "" && !isLocalRequest(r) {
+		writeAuthFailure(w)
+		return
+	}
+
+	// Check the budget first (read-only), then record only actual failures.
 	clientIP := getClientIP(r)
 	if !loginLimiterInstance.allow(clientIP) {
 		writeJSON(w, 429, map[string]string{"error": "too many login attempts, try again later"})
 		return
 	}
-	
-	// Limit request body size for login (max 1KB)
+
+	// The login body only carries a token; cap it at 1KB.
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1024))
 	if err != nil {
 		writeJSON(w, 400, map[string]string{"error": "bad body"})
@@ -138,27 +257,29 @@ func handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cfg.AdminToken != "" && subtle.ConstantTimeCompare([]byte(req.Token), []byte(cfg.AdminToken)) != 1 {
+		loginLimiterInstance.fail(clientIP)
 		writeJSON(w, 401, map[string]string{"error": "invalid token"})
 		return
 	}
+	// A success clears the counter: normal operations never lock themselves out.
+	loginLimiterInstance.reset(clientIP)
 	tok := newSessionToken()
 	createSession(tok, sessionTTL)
-	
-	// Determine if Secure flag should be set
-	secure := false
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto == "https" {
-		secure = true
-	} else if r.TLS != nil {
+
+	// Only mark the cookie Secure when the request really came over HTTPS.
+	// X-Forwarded-Proto is set by a reverse proxy, so it is trusted only from a
+	// configured proxy; r.TLS covers direct TLS and TLS-terminating proxies.
+	secure := r.TLS != nil
+	if proto := r.Header.Get("X-Forwarded-Proto"); proto == "https" && isTrustedProxy(r.RemoteAddr) {
 		secure = true
 	}
-	
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    tok,
 		Path:     "/",
 		MaxAge:   int(sessionTTL.Seconds()),
 		HttpOnly: true,
-		Secure:   secure, // Added for security (CWE-614)
+		Secure:   secure, // CWE-614
 		SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, 200, map[string]bool{"ok": true})
@@ -172,7 +293,7 @@ func handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
-
+// /admin/api/stats — KPI summary for last N hours (default 24).
 func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	hours := atoiDefault(r.URL.Query().Get("hours"), 24)
 	since := time.Now().Unix() - int64(hours)*3600
@@ -204,7 +325,7 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	stats["output_tokens"] = sumOT
 	stats["error_breakdown"] = errorBreakdown(since)
 
-	
+	// per-model breakdown
 	rows, _ := getDB().Query(`SELECT model, COUNT(*),
         SUM(CASE WHEN status=200 THEN 1 ELSE 0 END),
         COALESCE(AVG(total_ms),0),
@@ -232,7 +353,7 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	}
 	stats["by_model"] = byModel
 
-	
+	// per-proxy breakdown
 	prows, _ := getDB().Query(`SELECT COALESCE(proxy_name,'(direct)') as p, COUNT(*),
         SUM(CASE WHEN status=200 THEN 1 ELSE 0 END),
         COALESCE(AVG(total_ms),0)
@@ -259,7 +380,7 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, stats)
 }
 
-
+// /admin/api/timeseries?range=24h|7d|30d
 func handleAdminTimeseries(w http.ResponseWriter, r *http.Request) {
 	rng := r.URL.Query().Get("range")
 	if rng == "" {
@@ -289,7 +410,7 @@ func handleAdminTimeseries(w http.ResponseWriter, r *http.Request) {
 		Scan(...interface{}) error
 	}
 	if bucketSec == 86400 {
-		
+		// pull from stats_daily
 		r2, err := getDB().Query(`SELECT bucket, SUM(requests), SUM(successes), AVG(p50_ms), AVG(p95_ms),
             SUM(prompt_tokens), SUM(output_tokens)
             FROM stats_daily WHERE bucket >= ? GROUP BY bucket ORDER BY bucket`, since)
@@ -299,7 +420,7 @@ func handleAdminTimeseries(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = r2
 	} else if rng == "7d" {
-		
+		// stats_hourly
 		r2, err := getDB().Query(`SELECT bucket, SUM(requests), SUM(successes), AVG(p50_ms), AVG(p95_ms),
             SUM(prompt_tokens), SUM(output_tokens)
             FROM stats_hourly WHERE bucket >= ? GROUP BY bucket ORDER BY bucket`, since)
@@ -309,7 +430,7 @@ func handleAdminTimeseries(w http.ResponseWriter, r *http.Request) {
 		}
 		rows = r2
 	} else {
-		
+		// 24h: live aggregate from raw requests for fresh-out-of-the-oven curve
 		r2, err := getDB().Query(`SELECT (ts - ts % 3600) as b,
             COUNT(*),
             SUM(CASE WHEN status=200 THEN 1 ELSE 0 END),
@@ -345,7 +466,7 @@ func handleAdminTimeseries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]interface{}{"range": rng, "bucket_sec": bucketSec, "series": series})
 }
 
-
+// /admin/api/requests?limit=50&offset=0&model=...&status=...
 func handleAdminRequests(w http.ResponseWriter, r *http.Request) {
 	limit := atoiDefault(r.URL.Query().Get("limit"), 50)
 	if limit > 500 {
@@ -436,7 +557,7 @@ func handleAdminRequests(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-
+// /admin/api/proxies — GET list / POST create / PUT update / DELETE
 func handleAdminProxies(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "GET":
@@ -463,9 +584,9 @@ func handleAdminProxies(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-
+// /admin/api/proxies/{id}/{action} — PATCH update / DELETE delete / POST reset / POST toggle
 func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
-	
+	// /admin/api/proxies/123/(toggle|reset|update|delete)
 	rest := strings.TrimPrefix(r.URL.Path, "/admin/api/proxies/")
 	parts := strings.Split(rest, "/")
 	if len(parts) < 1 {
@@ -498,7 +619,7 @@ func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, 200, map[string]bool{"ok": true})
 		case "toggle":
-			
+			// flip enabled
 			cur := false
 			for _, p := range listProxies() {
 				if p.ID == id {
@@ -537,10 +658,10 @@ func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-
+// /admin/api/usage — 返回每个 IP slot 的当前限流用量。
 func handleAdminUsage(w http.ResponseWriter, r *http.Request) {
 	usage := allSlotUsage()
-	
+	// 加上代理名字以便 UI 显示
 	proxyNames := map[int64]string{}
 	for _, p := range listProxies() {
 		proxyNames[p.ID] = p.Name
@@ -580,9 +701,9 @@ func atoiDefault(s string, d int) int {
 	return n
 }
 
-
-
-
+// /admin/api/apikey — GET shows current key + lock status; POST rotate;
+//
+//	PATCH sets a custom key.
 func handleAdminAPIKey(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "GET":
@@ -591,7 +712,7 @@ func handleAdminAPIKey(w http.ResponseWriter, r *http.Request) {
 			"locked": apiKeyLocked,
 		})
 	case "POST":
-		
+		// rotate
 		k, err := rotateAPIKey()
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
@@ -617,14 +738,14 @@ func handleAdminAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-
-
-
-
-
-
-
-
+// /admin/api/test — 端到端连通性诊断。
+//
+// 走完整协议路径（chrome146 指纹 + 真 StreamGenerate）但：
+//   - 不消耗限流 slot（admin 诊断不算业务流量）
+//   - 不写入 requests 表（不污染业务统计）
+//   - 返回详细原因码 + 延迟 + 上游响应片段
+//
+// 可选参数 ?proxy_id=N 测某个代理（id=0 测直连 / 留空 = 自动按调度规则挑一个）。
 func handleAdminTest(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	proxyIDStr := q.Get("proxy_id")
@@ -637,7 +758,7 @@ func handleAdminTest(w http.ResponseWriter, r *http.Request) {
 	var proxyID int64
 	useDirect := false
 	if proxyIDStr == "" {
-		
+		// 自动模式：仿照 acquireSlot 优先代理池里第一个 enabled
 		for _, p := range listProxies() {
 			if p.Enabled && p.FailCount < 5 {
 				proxyURL = p.URL
@@ -690,22 +811,22 @@ func handleAdminTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, res)
 }
 
-
-
+// handleAdminConfig 读写运行时配置。GET 返回当前值 + 各项允许范围，
+// PUT 校验后立刻生效并持久化到 kv。
 func handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, 200, map[string]interface{}{
 			"config": rtCfg(),
 			"models": modelNamesSorted(),
-			
+			// 部署期配置只读展示，改这些要动 docker-compose.yml 并重启
 			"deploy": map[string]interface{}{
 				"host":        cfg.Host,
 				"port":        cfg.Port,
 				"db_path":     cfg.DBPath,
 				"cookie_file": cfg.CookieFile,
 				"admin_auth":  cfg.AdminToken != "",
-				
+				// 面板的部署配置表要展示 Key 是否被启动参数锁死
 				"api_key_locked": apiKeyLocked,
 			},
 		})
@@ -734,18 +855,18 @@ func modelNamesSorted() []string {
 	return names
 }
 
-
-
-
-
-
+// classifyError 把 requests.error 归到几个可行动的类别。
+//
+// 分类的意义在于"看到之后该做什么不一样"：上游瞬时拒绝只能重试、代理层失败
+// 该换代理或熔断、slot 满说明该加代理、协议错误才需要看代码。全混在一列原始
+// 错误串里，排查时分不出是被限流了还是真出故障。
 func classifyError(errStr string) string {
 	switch {
 	case errStr == "":
 		return ""
 	case strings.Contains(errStr, "no content frame"), strings.Contains(errStr, "failure reply"):
-		
-		
+		// 上游返回 200 但一个内容帧都没有。实测是瞬时拒绝，隔几分钟自行恢复，
+		// 跟频率/并发/累积次数都无关，重试即可。
 		return "upstream_rejected"
 	case strings.Contains(errStr, "slot full") || strings.Contains(errStr, "limit reached"):
 		return "rate_limited_local"
@@ -760,12 +881,12 @@ func classifyError(errStr string) string {
 	case strings.Contains(errStr, "unknown model"), strings.Contains(errStr, "not supported"):
 		return "bad_request"
 	default:
-		
+		// 连不上代理 / DNS / TLS 握手失败之类
 		return "network"
 	}
 }
 
-
+// errorBreakdown 统计窗口内各类错误的次数。
 func errorBreakdown(since int64) []map[string]interface{} {
 	rows, err := getDB().Query(
 		`SELECT COALESCE(error,''), COUNT(*) FROM requests
@@ -803,14 +924,14 @@ func errorBreakdown(since int64) []map[string]interface{} {
 	return out
 }
 
-
-
-
-
-
-
-
-
+// handleAdminLogs — GET /admin/api/logs (or DELETE /admin/api/logs)
+// Query parameters:
+//   tail: number of log entries (default 100, max 1000)
+//   since_id: return entries with ID > since_id
+//   source: filter by subsystem (e.g. rotate, cookie, bl, db)
+//   level: filter by level (INFO, WARN, ERROR)
+//   q: search keyword
+//   format: "text" (returns plain text logs) or "json" (default, structured JSON)
 func handleAdminLogs(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "DELETE" {
 		globalLogBuffer.Clear()
@@ -860,19 +981,20 @@ func handleAdminLogs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// checkAdminAuthConfig validates admin authentication configuration.
-// Returns a warning message if admin is open to external interfaces without token.
+// checkAdminAuthConfig checks the admin auth setup at startup.
+//
+// With no admin_token the admin API does not open to remote addresses (authOK
+// only lets loopback through), but the operator should still know: remote use
+// of the panel needs a token. An empty return means there is nothing to warn about.
 func checkAdminAuthConfig(host string) string {
 	if cfg.AdminToken != "" {
-		return "" // Token is set, OK
+		return ""
 	}
-	
-	// Check if binding to external interface
-	isLoopback := host == "127.0.0.1" || host == "::1" || host == "localhost"
-	if !isLoopback && host != "" {
-		return "WARNING: Admin UI is open to external interfaces without authentication token. " +
-			"Set ADMIN_TOKEN environment variable or admin_token in config.json. " +
-			"Binding to " + host + " with empty token allows unauthenticated access (CWE-306)"
+	switch host {
+	case "", "127.0.0.1", "::1", "localhost":
+		return "" // bound to this machine only; local management is the intent
 	}
-	return "" // Loopback or empty host, OK for development
+	return "WARNING: admin_token is empty, so the admin UI/API only accepts local (loopback) connections; " +
+		"remote management needs admin_token (--admin-token flag, ADMIN_TOKEN env or admin_token in config.json). " +
+		"Listening on " + host + " without a token will not expose admin endpoints (CWE-306)."
 }

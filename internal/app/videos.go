@@ -86,9 +86,22 @@ func handleCreateVideo(w http.ResponseWriter, r *http.Request) {
 	}
 	var req map[string]any
 	var fileRef *pendingUpload
+	// Video uploads (the multipart input_reference) are bigger than a JSON
+	// body, but they still need a cap (CWE-400): use whichever is larger of the
+	// configured limit and the single-image cap + 1MB.
+	limit := maxRequestBody()
+	if limit < maxImageBytes+(1<<20) {
+		limit = maxImageBytes + (1 << 20)
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
 		// OpenAI SDK shape: videos.create(prompt=..., input_reference=<file>) is multipart.
 		if err := r.ParseMultipartForm(maxImageBytes + 1<<20); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				writeRequestBodyTooLarge(w, limit)
+				return
+			}
 			writeJSON(w, 400, map[string]any{"error": map[string]string{"message": "bad multipart body: " + err.Error()}})
 			return
 		}
@@ -112,9 +125,15 @@ func handleCreateVideo(w http.ResponseWriter, r *http.Request) {
 			}
 			fileRef = &up
 		}
-	} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, 400, map[string]any{"error": map[string]string{"message": "bad json body"}})
-		return
+	} else {
+		body, ok := readRequestBody(w, r, limit)
+		if !ok {
+			return
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, 400, map[string]any{"error": map[string]string{"message": "bad json body"}})
+			return
+		}
 	}
 	prompt, _ := req["prompt"].(string)
 	if strings.TrimSpace(prompt) == "" {

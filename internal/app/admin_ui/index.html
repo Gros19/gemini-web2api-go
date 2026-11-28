@@ -1065,6 +1065,8 @@ const RT_GROUPS = [
         hint: '客户端没传 model 时用哪个' },
       { k: 'max_prompt_bytes', label: 'Prompt 字节上限', type: 'int', min: 0, max: 10000000,
         hint: '超了直接返回 400 context_length_exceeded。上游的墙实测在约 13 万 UTF-8 字节，按字节算跟语言无关（同字节数下中英文表现一致，而 token 数差 1.9 倍）。不拦的话上游从尾部静默截断，被吃掉的正是刚问的那句。0=不限' },
+      { k: 'max_request_body_bytes', label: '请求体字节上限', type: 'int', min: 0, max: 1073741824,
+        hint: '整个请求体（含图片、视频引用等）的上限，超了返回 413 payload_too_large。不设上限时一个超大请求就能把进程内存吃光。默认 10MB（10485760）。0 也按 10MB 算' },
       { k: 'impersonate', label: 'TLS 指纹', type: 'text',
         hint: 'chrome_146 / chrome_144 / firefox_147 / safari_16_0 …' },
       { k: 'firefox_fingerprint', label: 'Firefox 指纹（实验）', type: 'bool',

@@ -19,8 +19,8 @@
 - **File:** `internal/app/admin.go`
 
 ### Issue: Empty Admin Token Bypass
-- **Problem:** `cfg.AdminToken == ""` returned `true`, allowing unauthenticated admin access
-- **Fix:** Added `checkAdminAuthConfig()` startup warning when admin token is empty and host is not localhost
+- **Problem:** `cfg.AdminToken == ""` returned `true`, allowing unauthenticated admin access — with the default `host: 0.0.0.0` this exposed `GET /admin/api/apikey` to anyone who could reach the port
+- **Fix:** With an empty token the admin UI/API now only accepts requests whose peer address is loopback (`authOK` → `isLocalRequest`); remote callers get `403` with a message telling them to set `admin_token`. A startup warning (`checkAdminAuthConfig`) still explains this when the host is not a loopback address
 - **File:** `internal/app/admin.go`, `internal/app/app.go`
 
 ---
@@ -30,9 +30,11 @@
 ### Issue: CWE-400 (Unrestricted Resource Consumption)
 - **Problem:** `/v1/chat/completions` and `/v1/responses` endpoints read unlimited request bodies, enabling memory exhaustion attacks
 - **Fix:** 
-  - Added `MaxRequestBodyBytes` config field (default: 10MB)
-  - Both endpoints now use `io.LimitReader(r.Body, maxBytes+1)` and return `413 Payload Too Large` on overflow
-- **Files:** `internal/app/config.go`, `internal/app/runtime.go`, `internal/app/server.go`
+  - Added `MaxRequestBodyBytes` config field (default: 10MB), exposed in the runtime config and the admin UI (`max_request_body_bytes`)
+  - One shared helper (`readRequestBody`) caps `/v1/chat/completions`, `/v1/responses`, `/v1/videos` and the Gemini-native `/v1beta/models/...` endpoints; `/mcp` uses the same limit
+  - Overflow returns `413` **with a JSON error body** (`code: payload_too_large`) like every other API error
+  - `/v1/videos` keeps a media floor (`maxImageBytes + 1MB`) so reference-image uploads keep working
+- **Files:** `internal/app/config.go`, `internal/app/runtime.go`, `internal/app/server.go`, `internal/app/videos.go`, `internal/app/mcp.go`, `internal/app/gemini_api.go`
 
 ---
 
@@ -41,10 +43,11 @@
 ### Issue: CWE-305 (Authentication Bypass)
 - **Problem:** Admin login endpoint had no rate limiting, enabling brute-force attacks
 - **Fix:** 
-  - Added per-IP login rate limiter (10 attempts per 5-minute window)
-  - Returns `429 Too Many Requests` when limit exceeded
-  - Client IP extracted from `X-Forwarded-For`, `X-Real-IP`, or `RemoteAddr`
-- **File:** `internal/app/admin.go`
+  - Added per-IP login rate limiter (10 **failed** attempts per 5-minute window); a successful login clears the counter, so normal operators cannot lock themselves out
+  - Returns `429 Too Many Requests` when the failure budget is spent
+  - Client IP comes from `RemoteAddr` unless the peer is a configured trusted proxy (`trusted_proxies` / `TRUSTED_PROXIES`); only then are `X-Forwarded-For` / `X-Real-IP` honoured (walked right-to-left), so forged headers cannot reset the counter
+  - Stale address entries are swept so the map does not grow without bound
+- **File:** `internal/app/admin.go`, `internal/app/config.go`
 
 ---
 
@@ -62,23 +65,20 @@
 ### Issue: CWE-532 (Information Exposure Through Log Files)
 - **Problem:** Error messages containing API keys, Google session cookies, and Authorization headers were stored in plaintext in the database
 - **Fix:** 
-  - Added `sanitizeError()` function that masks:
-    - API keys (`sk-...`)
-    - Google session cookies (`SID=`, `SIDCC=`, `__Secure-1PSID=`, etc.)
-    - Authorization headers (`Bearer ...`)
-    - Cookie headers (`Cookie: ...`)
-  - All error messages passed through `sanitizeError()` before DB insertion
-- **File:** `internal/app/db.go`
+  - `sanitizeError()` delegates to the shared `maskSensitiveData()` (see §6): it replaces **only the secret value** with `[REDACTED]`, keeps the rest of the message (status codes, error bodies), masks **every** occurrence and only at token boundaries
+  - All error messages pass through it before DB insertion
+- **File:** `internal/app/db.go`, `internal/app/logger.go`
 
 ---
 
 ## 6. Log Message Redaction
 
 ### Issue: CWE-532 (Information Exposure Through Log Files)
-- **Problem:** Sensitive data (API keys, cookies, auth headers) could appear in application logs
+- **Problem:** Sensitive data (API keys, cookies, auth headers) could appear in application logs, and the first implementation matched the bare substring `sk-` — mangling ordinary lines such as `Dispatched task-99` and cutting 50–100 bytes around every match
 - **Fix:** 
-  - Added `maskSensitiveData()` function with same masking patterns as `sanitizeError()`
-  - All log entries (both `cleanMsg` and `raw`) passed through `maskSensitiveData()` before storage
+  - `maskSensitiveData()` uses token-boundary regexes: `sk-…` keys (`[A-Za-z0-9_-]{10,}` after a boundary), `Bearer <token>`, known Google cookie names (longest first, so `__Secure-1PSID=` is not read as `SID=`), and named credentials (`token=`, `api_key=`, `client_secret=`, …)
+  - Only the secret value becomes `[REDACTED]`; surrounding text is preserved, **all** matches are replaced, and the result is idempotent
+  - All log entries (both `cleanMsg` and `raw`) pass through it before storage
 - **File:** `internal/app/logger.go`
 
 ---
@@ -116,12 +116,16 @@
 
 ---
 
-## Build Verification
+## Build & Test Verification
 
-All changes compile successfully:
+All changes compile, vet and test cleanly:
 ```
-go build ./internal/app/  # exit 0
+go build ./...   # exit 0
+go vet ./...     # exit 0
+go test ./...    # ok gemini-web2api/internal/app
 ```
+
+New regression tests live in `internal/app/security_hardening_test.go` (masking of multiple keys while keeping `task-99`, masked DB errors, failure-only login limiting, X-Forwarded-For spoofing, empty-token admin access, JSON 413 on every endpoint).
 
 ---
 
@@ -132,7 +136,7 @@ go build ./internal/app/  # exit 0
 3. **Restrict SQLite DB file permissions** to `600` and encrypt backups
 4. **Use HTTPS reverse proxy** in production (nginx, Caddy, etc.)
 5. **Review proxy pool URLs** to ensure no sensitive information is embedded
-6. **Monitor logs** for `[REDACTED_*]` markers to verify sanitization is working
+6. **Monitor logs** for `[REDACTED]` markers to verify sanitization is working
 7. **Consider database migration** to MySQL/PostgreSQL for better access control
 
 ---

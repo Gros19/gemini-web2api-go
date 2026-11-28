@@ -722,22 +722,25 @@ Chrome 指纹得有别的理由（比如担心长期账号画像），不能指�
 
 ### 요청 본문 크기 제한 (Request Body Size Limits)
 
-- `/v1/chat/completions` 및 `/v1/responses` 엔드포인트: 기본 10MB 제한 (`max_request_body_bytes`)
-- 초과 시 `413 Payload Too Large` 반환
+- 모든 API 엔드포인트: 기본 10MB 제한 (`max_request_body_bytes`, 관리자 패널에서 변경 가능)
+  (`/v1/chat/completions`, `/v1/responses`, `/v1/videos`, `/v1beta/models/...`, `/mcp`)
+- 초과 시 `413` + JSON 오류(`code: payload_too_large`) — 다른 API 오류와 같은 형식
+- `/v1/videos`는 참조 이미지 업로드를 위해 `이미지 상한 + 1MB`를 하한으로 둠
 - 메모리 폭주 공격 (CWE-400) 방지
 
 ### 관리자 인증 (Admin Authentication)
 
 - 쿼리 문자열 토큰 인증 (`?token=***`) 제거 (CWE-598)
-- 세션 쿠키: `Secure`, `HttpOnly`, `SameSite=Lax`
-- 외부 바인딩 시 빈 토큰 시작 경고
-- 로그인 시도 제한: IP별 5분당 10회 (429 반환)
+- 세션 쿠키: `Secure`(HTTPS일 때), `HttpOnly`, `SameSite=Lax`
+- **`admin_token`이 비어 있으면 관리자 UI/API는 루프백(127.0.0.1/::1)에서만 동작** — 외부 주소는 403과 설정 안내. 외부 바인딩 시 기동 경고
+- 로그인 시도 제한: IP별 5분당 **실패** 10회 (429 반환). 성공하면 카운터 초기화 — 정상 로그인은 잠금에 영향 없음
+- `X-Forwarded-For`/`X-Real-IP`는 `trusted_proxies`(또는 `TRUSTED_PROXIES` 환경변수)에 등록한 프록시에서 온 요청에만 신뢰 (헤더 위조로 제한 우회 불가)
 
 ### 데이터 저장 (Data Storage)
 
 - SQLite: 쿠키/API 키 평문 저장 (CWE-312) — DB 파일 권한 제한 및 백업 암호화 권장
-- 오류 메시지: DB 저장 전 민감 정보 마스킹 (API 키, Google 쿠키, Authorization 헤더)
-- 로그: 모든 로그 메시지 민감 정보 자동 마스킹
+- 오류 메시지: DB 저장 전 민감 값 마스킹 (API 키, Google 쿠키, Authorization 헤더) — `[REDACTED]`, 주변 문맥 보존
+- 로그: 모든 로그 메시지 민감 값 자동 마스킹 (모든 매치, `task-99` 같은 정상 문자열은 보존)
 
 ### Rate Limiting
 
@@ -747,8 +750,8 @@ Chrome 指纹得有别的理由（比如担心长期账号画像），不能指�
 
 ### 권장 사항 (Recommendations)
 
-1. `admin_token` 설정하고 빈 값 방지
-2. `host`를 `127.0.0.1`로 바인딩하거나 trusted reverse proxy 뒤에서 `X-Forwarded-Proto` 사용
+1. `admin_token` 설정하고 빈 값 방지 (비어 있으면 관리 API는 로컬 전용)
+2. `host`를 `127.0.0.1`로 바인딩하거나, reverse proxy 뒤에 둘 때는 `trusted_proxies`에 그 프록시를 등록
 3. SQLite DB 파일 권한 `600` 설정, 백업 암호화
 4. 프로덕션에서 HTTPS reverse proxy 사용
 5. proxy pool의 proxy URL에 민감한 정보 없음 확인
