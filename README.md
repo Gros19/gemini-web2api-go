@@ -709,6 +709,50 @@ Chrome 指纹得有别的理由（比如担心长期账号画像），不能指�
 - Gemini 网页端不返回真 token 数（实测响应里没有任何 token/usage 字段，只能本地估算）
 - **检查更新由浏览器发起，服务端不联网查版本**：打开面板时浏览器请求 `api.github.com` 的 latest release（结果缓存 6 小时），所以配了代理池的部署不会因为查更新从本机 IP 出网。不想要可以在「关于」页关掉自动检查
 
+## 보안 (Security)
+
+> 2026-11-29 보안 감사 및 개선 사항
+
+### TLS指纹 (TLS Fingerprint)
+
+- `tls-client` 라이브러리로 Chrome 146 실제 TLS fingerprint 사용
+- `--impersonate` 플래그로 프로필 변경 가능: `chrome_146`, `chrome_133`, `firefox_147`, `safari_16_0` 등
+- fingerprint 변경 시 Google의 bot detection 우회에 도움되나, 100% 보장 아님
+- proxy 사용 시 proxy 서버가 TLS handshake 관찰 가능
+
+### 요청 본문 크기 제한 (Request Body Size Limits)
+
+- `/v1/chat/completions` 및 `/v1/responses` 엔드포인트: 기본 10MB 제한 (`max_request_body_bytes`)
+- 초과 시 `413 Payload Too Large` 반환
+- 메모리 폭주 공격 (CWE-400) 방지
+
+### 관리자 인증 (Admin Authentication)
+
+- 쿼리 문자열 토큰 인증 (`?token=***`) 제거 (CWE-598)
+- 세션 쿠키: `Secure`, `HttpOnly`, `SameSite=Lax`
+- 외부 바인딩 시 빈 토큰 시작 경고
+- 로그인 시도 제한: IP별 5분당 10회 (429 반환)
+
+### 데이터 저장 (Data Storage)
+
+- SQLite: 쿠키/API 키 평문 저장 (CWE-312) — DB 파일 권한 제한 및 백업 암호화 권장
+- 오류 메시지: DB 저장 전 민감 정보 마스킹 (API 키, Google 쿠키, Authorization 헤더)
+- 로그: 모든 로그 메시지 민감 정보 자동 마스킹
+
+### Rate Limiting
+
+- per-proxy-ID 기반 제한 (per-IP 아님)
+- 동시 요청, 분당/시간당 요청 수 제한
+- 여러 사용자가 동일 proxy 공유 시 공통 제한 적용
+
+### 권장 사항 (Recommendations)
+
+1. `admin_token` 설정하고 빈 값 방지
+2. `host`를 `127.0.0.1`로 바인딩하거나 trusted reverse proxy 뒤에서 `X-Forwarded-Proto` 사용
+3. SQLite DB 파일 권한 `600` 설정, 백업 암호화
+4. 프로덕션에서 HTTPS reverse proxy 사용
+5. proxy pool의 proxy URL에 민감한 정보 없음 확인
+
 ## OpenAI 协议覆盖
 
 | 路径 | 状态 | 备注 |

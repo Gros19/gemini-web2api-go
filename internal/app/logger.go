@@ -7,18 +7,18 @@ import (
 	"time"
 )
 
-// LogEntry represents a single structured log line.
+
 type LogEntry struct {
 	ID        int64     `json:"id"`
 	Timestamp time.Time `json:"ts"`
 	TimeStr   string    `json:"time"`
-	Level     string    `json:"level"`  // INFO, WARN, ERROR
-	Source    string    `json:"source"` // scheduler, cookie, rotate, bl, context, conv, media, vision, db, config, general
+	Level     string    `json:"level"`  
+	Source    string    `json:"source"` 
 	Message   string    `json:"message"`
 	Raw       string    `json:"raw"`
 }
 
-// LogRingBuffer stores the last N log entries in memory safely.
+
 type LogRingBuffer struct {
 	mu       sync.RWMutex
 	capacity int
@@ -26,7 +26,7 @@ type LogRingBuffer struct {
 	nextID   int64
 }
 
-// Global log buffer with a default capacity of 1000 lines.
+
 var globalLogBuffer = newLogRingBuffer(1000)
 
 func newLogRingBuffer(capacity int) *LogRingBuffer {
@@ -42,27 +42,88 @@ func newLogRingBuffer(capacity int) *LogRingBuffer {
 
 var tagRegexp = regexp.MustCompile(`^\[([a-zA-Z0-9_\-]+)\]\s*(.*)$`)
 
-// 状态码只认独立的数字：消息里常有字节数、账号编号（"发 1500 字节"、"账号 #401"），
-// 按子串匹配会把它们判成错误。前后不能紧挨数字，也不能是 # 后面的编号。
+
+
 var (
 	logHTTPErrRe = regexp.MustCompile(`(^|[^0-9#])(401|403|5\d\d)([^0-9]|$)`)
 	log429Re     = regexp.MustCompile(`(^|[^0-9#])429([^0-9]|$)`)
 )
 
-// parseLogMeta classifies source and level from the message string.
+// maskSensitiveData masks sensitive information in log messages (CWE-532)
+// Masks API keys, Google cookies, and authorization headers
+func maskSensitiveData(msg string) string {
+	// Mask API keys (sk-...)
+	if idx := strings.Index(msg, "sk-"); idx >= 0 {
+		start := idx
+		if start > 50 {
+			start = idx - 50
+		}
+		end := idx + 50
+		if end > len(msg) {
+			end = len(msg)
+		}
+		msg = msg[:start] + "[REDACTED_API_KEY]" + msg[end:]
+	}
+	
+	// Mask Google session cookies (SID=..., SIDCC=..., __Secure-...)
+	cookiePatterns := []string{"SID=", "SIDCC=", "__Secure-1PSID=", "__Secure-3PSID=", "APISID=", "HSID=", "SSID="}
+	for _, pattern := range cookiePatterns {
+		if idx := strings.Index(msg, pattern); idx >= 0 {
+			start := idx
+			if start > 50 {
+				start = idx - 50
+			}
+			end := idx + 100
+			if end > len(msg) {
+				end = len(msg)
+			}
+			msg = msg[:start] + "[REDACTED_GOOGLE_COOKIE]" + msg[end:]
+		}
+	}
+	
+	// Mask Authorization headers (Bearer ...)
+	if idx := strings.Index(msg, "Bearer "); idx >= 0 {
+		start := idx
+		if start > 50 {
+			start = idx - 50
+		}
+		end := idx + 100
+		if end > len(msg) {
+			end = len(msg)
+		}
+		msg = msg[:start] + "[REDACTED_AUTH_HEADER]" + msg[end:]
+	}
+	
+	// Mask cookie values in general (cookie=... or Cookie: ...)
+	if idx := strings.Index(strings.ToLower(msg), "cookie:"); idx >= 0 {
+		start := idx
+		if start > 50 {
+			start = idx - 50
+		}
+		end := idx + 200
+		if end > len(msg) {
+			end = len(msg)
+		}
+		msg = msg[:start] + "[REDACTED_COOKIE_HEADER]" + msg[end:]
+	}
+	
+	return msg
+}
+
+
 func parseLogMeta(msg string) (source, level, cleanMsg string) {
 	cleanMsg = strings.TrimSpace(msg)
 	source = "general"
 	level = "INFO"
 
-	// Extract [tag] if present at the start of cleanMsg
+	
 	if m := tagRegexp.FindStringSubmatch(cleanMsg); len(m) == 3 {
 		source = strings.ToLower(m[1])
 		cleanMsg = strings.TrimSpace(m[2])
 	}
 
 	lower := strings.ToLower(cleanMsg)
-	// Determine level
+	
 	if strings.Contains(lower, "failed") ||
 		strings.Contains(lower, "failure") ||
 		strings.Contains(lower, "error") ||
@@ -86,12 +147,16 @@ func parseLogMeta(msg string) (source, level, cleanMsg string) {
 	return source, level, cleanMsg
 }
 
-// Add appends a new entry to the circular buffer.
+
 func (b *LogRingBuffer) Add(now time.Time, msg, raw string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	source, level, cleanMsg := parseLogMeta(msg)
+	
+	// Mask sensitive data in log messages (CWE-532)
+	cleanMsg = maskSensitiveData(cleanMsg)
+	raw = maskSensitiveData(raw)
 
 	entry := LogEntry{
 		ID:        b.nextID,
@@ -105,14 +170,14 @@ func (b *LogRingBuffer) Add(now time.Time, msg, raw string) {
 	b.nextID++
 
 	if len(b.entries) >= b.capacity {
-		// Shift by slicing off oldest item
+		
 		b.entries = append(b.entries[1:], entry)
 	} else {
 		b.entries = append(b.entries, entry)
 	}
 }
 
-// LogFilter defines filtering options for querying logs.
+
 type LogFilter struct {
 	Tail    int
 	SinceID int64
@@ -121,7 +186,7 @@ type LogFilter struct {
 	Query   string
 }
 
-// Query returns entries matching the given filter.
+
 func (b *LogRingBuffer) Query(f LogFilter) []LogEntry {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -166,7 +231,7 @@ func (b *LogRingBuffer) Query(f LogFilter) []LogEntry {
 	return matched
 }
 
-// Clear resets the log buffer.
+
 func (b *LogRingBuffer) Clear() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
